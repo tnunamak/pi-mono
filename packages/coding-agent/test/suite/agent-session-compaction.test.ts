@@ -101,6 +101,14 @@ function createTool(name: string, toolRuns: string[], output: string): AgentTool
 	};
 }
 
+function createDeferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+	let resolve = (_value: T) => {};
+	const promise = new Promise<T>((resolvePromise) => {
+		resolve = resolvePromise;
+	});
+	return { promise, resolve };
+}
+
 describe("AgentSession compaction characterization", () => {
 	const harnesses: Harness[] = [];
 
@@ -190,6 +198,7 @@ describe("AgentSession compaction characterization", () => {
 		const toolRuns: string[] = [];
 		const providerContexts: string[][] = [];
 		const eventOrder: string[] = [];
+		const extensionContinuations: Array<"compaction" | undefined> = [];
 		let session: Harness["session"];
 		const harness = await createHarness({
 			models: [{ id: "faux-1", contextWindow: 20_000, maxTokens: 100 }],
@@ -214,12 +223,16 @@ describe("AgentSession compaction characterization", () => {
 							});
 						}
 					});
+					pi.on("agent_end", (event) => {
+						extensionContinuations.push(event.continuation);
+					});
 				},
 			],
 		});
 		harnesses.push(harness);
 		session = harness.session;
 		harness.session.subscribe((event) => {
+			if (event.type === "agent_end") eventOrder.push(`agent_end:${event.continuation ?? "final"}`);
 			if (event.type === "compaction_end") eventOrder.push("compaction_end");
 			if (event.type === "agent_settled") eventOrder.push("agent_settled");
 		});
@@ -253,6 +266,180 @@ describe("AgentSession compaction characterization", () => {
 			harness.session.messages.filter((message) => message.role === "user").map((message) => message.content),
 		).toEqual([[{ type: "text", text: "queued operator message" }]]);
 		expect(eventOrder.indexOf("compaction_end")).toBeLessThan(eventOrder.indexOf("provider_3"));
+		expect(eventOrder).toContain("agent_end:compaction");
+		expect(eventOrder).toContain("agent_end:final");
+		expect(eventOrder.indexOf("agent_end:compaction")).toBeLessThan(eventOrder.indexOf("compaction_end"));
+		expect(eventOrder.indexOf("provider_3")).toBeLessThan(eventOrder.indexOf("agent_end:final"));
+		expect(eventOrder.indexOf("agent_end:final")).toBeLessThan(eventOrder.indexOf("agent_settled"));
+		expect(extensionContinuations).toEqual(["compaction", undefined]);
+		expect(harness.eventsOfType("agent_settled")).toHaveLength(1);
+	});
+
+	it("refuses a pending checkpoint after reload", async () => {
+		const compactorStarted = createDeferred<void>();
+		const releaseCompactor = createDeferred<void>();
+		const toolRuns: string[] = [];
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 20_000, maxTokens: 100 }],
+			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 10_000 } },
+			tools: [createTool("large", toolRuns, "A".repeat(50_000)), createTool("second", toolRuns, "second")],
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", async (event) => {
+						compactorStarted.resolve(undefined);
+						await releaseCompactor.promise;
+						return {
+							compaction: {
+								summary: "stale reload checkpoint",
+								firstKeptEntryId: event.preparation.firstKeptEntryId,
+								tokensBefore: event.preparation.tokensBefore,
+								details: {},
+							},
+						};
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("large", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("second", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("must not be requested"),
+		]);
+
+		const promptPromise = harness.session.prompt("start");
+		await compactorStarted.promise;
+		await harness.session.reload();
+		releaseCompactor.resolve(undefined);
+		await promptPromise;
+
+		expect(toolRuns).toEqual(["large", "second"]);
+		expect(harness.faux.state.callCount).toBe(2);
+		expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toEqual([]);
+		expect(harness.eventsOfType("agent_settled")).toHaveLength(1);
+	});
+
+	it("refuses a pending checkpoint after leaf ABA navigation", async () => {
+		const toolRuns: string[] = [];
+		let session: Harness["session"];
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 20_000, maxTokens: 100 }],
+			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 10_000 } },
+			tools: [createTool("large", toolRuns, "A".repeat(50_000)), createTool("second", toolRuns, "second")],
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", async (event) => {
+						const previousLeaf = event.branchEntries.at(-2);
+						const checkpointLeaf = event.branchEntries.at(-1);
+						if (!previousLeaf || !checkpointLeaf) throw new Error("Expected a checkpoint branch");
+						await session.navigateTree(previousLeaf.id);
+						await session.navigateTree(checkpointLeaf.id);
+						return {
+							compaction: {
+								summary: "stale ABA checkpoint",
+								firstKeptEntryId: event.preparation.firstKeptEntryId,
+								tokensBefore: event.preparation.tokensBefore,
+								details: {},
+							},
+						};
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		session = harness.session;
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("large", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("second", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("must not be requested"),
+		]);
+
+		await harness.session.prompt("start");
+
+		expect(toolRuns).toEqual(["large", "second"]);
+		expect(harness.faux.state.callCount).toBe(2);
+		expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toEqual([]);
+	});
+
+	it("refuses continuation when navigation invalidates a durable checkpoint", async () => {
+		const toolRuns: string[] = [];
+		let session: Harness["session"];
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 20_000, maxTokens: 100 }],
+			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 10_000 } },
+			tools: [createTool("large", toolRuns, "A".repeat(50_000)), createTool("second", toolRuns, "second")],
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", (event) => ({
+						compaction: {
+							summary: "durable checkpoint",
+							firstKeptEntryId: event.preparation.firstKeptEntryId,
+							tokensBefore: event.preparation.tokensBefore,
+							details: {},
+						},
+					}));
+					pi.on("session_compact", async (event) => {
+						if (!event.compactionEntry.parentId) throw new Error("Expected compacted checkpoint parent");
+						await session.navigateTree(event.compactionEntry.parentId);
+						await session.navigateTree(event.compactionEntry.id);
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		session = harness.session;
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("large", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("second", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("must not be requested"),
+		]);
+
+		await harness.session.prompt("start");
+
+		expect(toolRuns).toEqual(["large", "second"]);
+		expect(harness.faux.state.callCount).toBe(2);
+		expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toHaveLength(1);
+		expect(harness.eventsOfType("agent_settled")).toHaveLength(1);
+	});
+
+	it("aborts a checkpoint compactor immediately even when its handler does not settle", async () => {
+		const compactorStarted = createDeferred<void>();
+		const releaseCompactor = createDeferred<void>();
+		let compactionSignal: AbortSignal | undefined;
+		const toolRuns: string[] = [];
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 20_000, maxTokens: 100 }],
+			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 10_000 } },
+			tools: [createTool("large", toolRuns, "A".repeat(50_000)), createTool("second", toolRuns, "second")],
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", async (event) => {
+						compactionSignal = event.signal;
+						compactorStarted.resolve(undefined);
+						await releaseCompactor.promise;
+						return undefined;
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("large", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("second", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("must not be requested"),
+		]);
+
+		const promptPromise = harness.session.prompt("start");
+		await compactorStarted.promise;
+		const abortPromise = harness.session.abort();
+		expect(compactionSignal?.aborted).toBe(true);
+		await abortPromise;
+		await promptPromise;
+		releaseCompactor.resolve(undefined);
+
+		expect(toolRuns).toEqual(["large", "second"]);
+		expect(harness.faux.state.callCount).toBe(2);
+		expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toEqual([]);
 		expect(harness.eventsOfType("agent_settled")).toHaveLength(1);
 	});
 

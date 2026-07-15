@@ -835,13 +835,14 @@ Emitted when the agent begins processing a prompt.
 
 ### agent_end
 
-Emitted when one low-level agent run completes. Contains all messages generated during this run. If `willRetry` is true, an automatic retry will follow.
+Emitted when one low-level agent run completes. Contains all messages generated during this run. If `willRetry` is true, an automatic retry will follow. If `continuation` is `"compaction"`, Pi stopped at a mid-tool-loop compaction checkpoint; keep the external turn active until `agent_settled`.
 
 ```json
 {
   "type": "agent_end",
   "messages": [...],
-  "willRetry": false
+  "willRetry": false,
+  "continuation": "compaction"
 }
 ```
 

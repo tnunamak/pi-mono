@@ -131,6 +131,8 @@ export type AgentSessionEvent =
 			type: "agent_end";
 			messages: AgentMessage[];
 			willRetry: boolean;
+			/** This low-level run stopped at a compaction checkpoint before its continuation. */
+			continuation?: "compaction";
 	  }
 	| { type: "agent_settled" }
 	| {
@@ -251,6 +253,7 @@ interface ToolDefinitionEntry {
 interface ToolLoopCompactionIntent {
 	sessionId: string;
 	leafId: string | null;
+	generation: number;
 	assistantTimestamp: number;
 	tailRole: "toolResult" | "user";
 	minimumKeepRecentTokens: number;
@@ -301,6 +304,8 @@ export class AgentSession {
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
 	private _overflowRecoveryAttempted = false;
 	private _toolLoopCompactionIntent: ToolLoopCompactionIntent | undefined;
+	/** Monotonic ownership boundary for checkpoint work that outlives an agent loop. */
+	private _toolLoopCompactionGeneration = 0;
 
 	// Branch summarization state
 	private _branchSummaryAbortController: AbortController | undefined = undefined;
@@ -539,6 +544,7 @@ export class AgentSession {
 		this._toolLoopCompactionIntent = {
 			sessionId: this.sessionId,
 			leafId: this.sessionManager.getLeafId(),
+			generation: this._toolLoopCompactionGeneration,
 			assistantTimestamp: turn.message.timestamp,
 			tailRole: tail.role,
 			minimumKeepRecentTokens,
@@ -549,9 +555,26 @@ export class AgentSession {
 	private _matchesToolLoopCompactionIntent(intent: ToolLoopCompactionIntent): boolean {
 		return (
 			this._toolLoopCompactionIntent === intent &&
+			intent.generation === this._toolLoopCompactionGeneration &&
 			this.sessionId === intent.sessionId &&
 			this.sessionManager.getLeafId() === intent.leafId &&
 			this.agent.state.messages.at(-1)?.role === intent.tailRole
+		);
+	}
+
+	private _invalidateToolLoopCompactionIntent(): void {
+		this._toolLoopCompactionGeneration++;
+		this._toolLoopCompactionIntent = undefined;
+	}
+
+	private _isToolLoopCompactionCheckpoint(event: Extract<AgentEvent, { type: "agent_end" }>): boolean {
+		const intent = this._toolLoopCompactionIntent;
+		return (
+			intent !== undefined &&
+			event.messages.some(
+				(message) => message.role === "assistant" && message.timestamp === intent.assistantTimestamp,
+			) &&
+			this._matchesToolLoopCompactionIntent(intent)
 		);
 	}
 
@@ -608,6 +631,7 @@ export class AgentSession {
 
 	/** Internal handler for agent events - shared by subscribe and reconnect */
 	private _handleAgentEvent = async (event: AgentEvent): Promise<void> => {
+		const isCompactionCheckpoint = event.type === "agent_end" && this._isToolLoopCompactionCheckpoint(event);
 		// When a user message starts, check if it's from either queue and remove it BEFORE emitting
 		// This ensures the UI sees the updated queue state
 		if (event.type === "message_start" && event.message.role === "user") {
@@ -631,10 +655,18 @@ export class AgentSession {
 		}
 
 		// Emit to extensions first
-		await this._emitExtensionEvent(event);
+		await this._emitExtensionEvent(event, isCompactionCheckpoint);
 
 		// Notify all listeners
-		this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
+		this._emit(
+			event.type === "agent_end"
+				? {
+						...event,
+						willRetry: this._willRetryAfterAgentEnd(event),
+						...(isCompactionCheckpoint ? { continuation: "compaction" as const } : {}),
+					}
+				: event,
+		);
 
 		// Handle session persistence
 		if (event.type === "message_end") {
@@ -733,12 +765,16 @@ export class AgentSession {
 	}
 
 	/** Emit extension events based on agent events */
-	private async _emitExtensionEvent(event: AgentEvent): Promise<void> {
+	private async _emitExtensionEvent(event: AgentEvent, isCompactionCheckpoint = false): Promise<void> {
 		if (event.type === "agent_start") {
 			this._turnIndex = 0;
 			await this._extensionRunner.emit({ type: "agent_start" });
 		} else if (event.type === "agent_end") {
-			await this._extensionRunner.emit({ type: "agent_end", messages: event.messages });
+			await this._extensionRunner.emit({
+				type: "agent_end",
+				messages: event.messages,
+				...(isCompactionCheckpoint ? { continuation: "compaction" as const } : {}),
+			});
 		} else if (event.type === "turn_start") {
 			const extensionEvent: TurnStartEvent = {
 				type: "turn_start",
@@ -859,7 +895,7 @@ export class AgentSession {
 	 * Call this when completely done with the session.
 	 */
 	dispose(): void {
-		this._toolLoopCompactionIntent = undefined;
+		this._invalidateToolLoopCompactionIntent();
 		try {
 			this.abortRetry();
 			this.abortCompaction();
@@ -1577,8 +1613,9 @@ export class AgentSession {
 	 * Abort current operation and wait for agent to become idle.
 	 */
 	async abort(): Promise<void> {
-		this._toolLoopCompactionIntent = undefined;
+		this._invalidateToolLoopCompactionIntent();
 		this.abortRetry();
+		this.abortCompaction();
 		this.agent.abort();
 		await this.waitForIdle();
 	}
@@ -1842,15 +1879,21 @@ export class AgentSession {
 			let fromExtension = false;
 
 			if (this._extensionRunner.hasHandlers("session_before_compact")) {
-				const result = (await this._extensionRunner.emit({
-					type: "session_before_compact",
-					preparation,
-					branchEntries: pathEntries,
-					customInstructions,
-					reason: "manual",
-					willRetry: false,
-					signal: this._compactionAbortController.signal,
-				})) as SessionBeforeCompactResult | undefined;
+				const result = await this._awaitAbortableCompactionHandler(
+					this._extensionRunner.emit({
+						type: "session_before_compact",
+						preparation,
+						branchEntries: pathEntries,
+						customInstructions,
+						reason: "manual",
+						willRetry: false,
+						signal: this._compactionAbortController.signal,
+					}) as Promise<SessionBeforeCompactResult | undefined>,
+					this._compactionAbortController.signal,
+				);
+				if (this._compactionAbortController.signal.aborted) {
+					throw new Error("Compaction cancelled");
+				}
 
 				if (result?.cancel) {
 					throw new Error("Compaction cancelled");
@@ -1956,6 +1999,25 @@ export class AgentSession {
 	abortCompaction(): void {
 		this._compactionAbortController?.abort();
 		this._autoCompactionAbortController?.abort();
+	}
+
+	private async _awaitAbortableCompactionHandler<T>(promise: Promise<T>, signal: AbortSignal): Promise<T | undefined> {
+		if (signal.aborted) {
+			return undefined;
+		}
+
+		let onAbort: (() => void) | undefined;
+		const aborted = new Promise<undefined>((resolve) => {
+			onAbort = () => resolve(undefined);
+			signal.addEventListener("abort", onAbort, { once: true });
+		});
+		try {
+			return await Promise.race([promise, aborted]);
+		} finally {
+			if (onAbort) {
+				signal.removeEventListener("abort", onAbort);
+			}
+		}
 	}
 
 	/**
@@ -2122,15 +2184,28 @@ export class AgentSession {
 			let fromExtension = false;
 
 			if (this._extensionRunner.hasHandlers("session_before_compact")) {
-				const extensionResult = (await this._extensionRunner.emit({
-					type: "session_before_compact",
-					preparation,
-					branchEntries: pathEntries,
-					customInstructions: undefined,
-					reason,
-					willRetry,
-					signal: this._autoCompactionAbortController.signal,
-				})) as SessionBeforeCompactResult | undefined;
+				const extensionResult = await this._awaitAbortableCompactionHandler(
+					this._extensionRunner.emit({
+						type: "session_before_compact",
+						preparation,
+						branchEntries: pathEntries,
+						customInstructions: undefined,
+						reason,
+						willRetry,
+						signal: this._autoCompactionAbortController.signal,
+					}) as Promise<SessionBeforeCompactResult | undefined>,
+					this._autoCompactionAbortController.signal,
+				);
+				if (this._autoCompactionAbortController.signal.aborted) {
+					this._emit({
+						type: "compaction_end",
+						reason,
+						result: undefined,
+						aborted: true,
+						willRetry: false,
+					});
+					return false;
+				}
 
 				if (extensionResult?.cancel) {
 					this._emit({
@@ -2655,6 +2730,7 @@ export class AgentSession {
 	}
 
 	async reload(options?: { beforeSessionStart?: () => void | Promise<void> }): Promise<void> {
+		this._invalidateToolLoopCompactionIntent();
 		const previousFlagValues = this._extensionRunner.getFlagValues();
 		await emitSessionShutdownEvent(this._extensionRunner, { type: "session_shutdown", reason: "reload" });
 		await this.settingsManager.reload();
@@ -2919,6 +2995,7 @@ export class AgentSession {
 		if (targetId === oldLeafId) {
 			return { cancelled: false };
 		}
+		this._invalidateToolLoopCompactionIntent();
 
 		// Model required for summarization
 		if (options.summarize && !this.model) {

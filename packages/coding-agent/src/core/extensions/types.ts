@@ -703,6 +703,8 @@ export interface AgentStartEvent {
 export interface AgentEndEvent {
 	type: "agent_end";
 	messages: AgentMessage[];
+	/** Present when this low-level run stopped at a compaction checkpoint before its continuation. */
+	continuation?: "compaction";
 }
 
 /** Fired after an agent run has fully settled and no automatic retry, compaction, or queued continuation will run. */

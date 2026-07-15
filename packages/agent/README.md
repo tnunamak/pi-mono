@@ -210,6 +210,12 @@ const agent = new Agent({
     }
   },
 
+  // Public checkpoint hook. Return true only after the completed turn can end
+  // without polling queues or making another provider request.
+  shouldStopAfterTurn: async ({ message, toolResults, context, newMessages }) => {
+    return shouldCheckpoint(context.messages);
+  },
+
   // Custom thinking budgets for token-based providers
   thinkingBudgets: {
     minimal: 128,
@@ -274,6 +280,7 @@ agent.state.tools = [myTool];
 agent.toolExecution = "sequential";
 agent.beforeToolCall = async ({ toolCall }) => undefined;
 agent.afterToolCall = async ({ toolCall, result }) => undefined;
+agent.shouldStopAfterTurn = async ({ context }) => shouldCheckpoint(context.messages);
 agent.state.messages = newMessages; // top-level array is copied
 agent.state.messages.push(message);
 agent.reset();

@@ -101,6 +101,29 @@ describe("Agent", () => {
 		expect(agent.state.thinkingLevel).toBe("low");
 	});
 
+	it("exposes shouldStopAfterTurn as a mutable public checkpoint hook", async () => {
+		let checkpointCalls = 0;
+		const agent = new Agent({
+			streamFn: () => {
+				const stream = new MockAssistantStream();
+				queueMicrotask(() => {
+					stream.push({ type: "done", reason: "stop", message: createAssistantMessage("done") });
+				});
+				return stream;
+			},
+		});
+		agent.shouldStopAfterTurn = ({ message, context }) => {
+			checkpointCalls++;
+			expect(message.role).toBe("assistant");
+			expect(context.messages.at(-1)?.role).toBe("assistant");
+			return true;
+		};
+
+		await agent.prompt("checkpoint");
+
+		expect(checkpointCalls).toBe(1);
+	});
+
 	it("should subscribe to events", () => {
 		const agent = new Agent();
 
