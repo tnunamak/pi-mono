@@ -22,6 +22,7 @@ import type {
 	AgentState,
 	AgentTool,
 	PrepareNextTurnContext,
+	ShouldStopAfterTurnContext,
 	ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ImageContent, Message, Model, TextContent } from "@earendil-works/pi-ai/compat";
@@ -247,6 +248,14 @@ interface ToolDefinitionEntry {
 	sourceInfo: SourceInfo;
 }
 
+interface ToolLoopCompactionIntent {
+	sessionId: string;
+	leafId: string | null;
+	assistantTimestamp: number;
+	tailRole: "toolResult" | "user";
+	minimumKeepRecentTokens: number;
+}
+
 function estimateMessagesTokens(messages: AgentMessage[]): number {
 	let tokens = 0;
 	for (const message of messages) {
@@ -291,6 +300,7 @@ export class AgentSession {
 	private _compactionAbortController: AbortController | undefined = undefined;
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
 	private _overflowRecoveryAttempted = false;
+	private _toolLoopCompactionIntent: ToolLoopCompactionIntent | undefined;
 
 	// Branch summarization state
 	private _branchSummaryAbortController: AbortController | undefined = undefined;
@@ -360,6 +370,7 @@ export class AgentSession {
 		this._unsubscribeAgent = this.agent.subscribe(this._handleAgentEvent);
 		this._installAgentToolHooks();
 		this._installAgentNextTurnRefresh();
+		this._installAgentCompactionCheckpoint();
 
 		this._buildRuntime({
 			activeToolNames: this._initialActiveToolNames,
@@ -491,6 +502,57 @@ export class AgentSession {
 				thinkingLevel: this.agent.state.thinkingLevel,
 			};
 		};
+	}
+
+	private _installAgentCompactionCheckpoint(): void {
+		const previousShouldStopAfterTurn = this.agent.shouldStopAfterTurn;
+		this.agent.shouldStopAfterTurn = async (turn, signal) => {
+			if (await previousShouldStopAfterTurn?.(turn, signal)) {
+				return true;
+			}
+			return this._shouldStopForToolLoopCompaction(turn);
+		};
+	}
+
+	private _shouldStopForToolLoopCompaction(turn: ShouldStopAfterTurnContext): boolean {
+		const settings = this.settingsManager.getCompactionSettings();
+		if (!settings.enabled || turn.message.stopReason === "error" || turn.message.stopReason === "aborted") {
+			return false;
+		}
+
+		const tail = turn.context.messages.at(-1);
+		if (tail?.role !== "toolResult" && tail?.role !== "user") {
+			return false;
+		}
+
+		const contextTokens = calculateContextTokens(turn.message.usage);
+		const contextWindow = this.model?.contextWindow ?? 0;
+		if (!shouldCompact(contextTokens, contextWindow, settings)) {
+			return false;
+		}
+		const assistantIndex = turn.context.messages.lastIndexOf(turn.message);
+		if (assistantIndex === -1) {
+			return false;
+		}
+		const minimumKeepRecentTokens = estimateMessagesTokens(turn.context.messages.slice(assistantIndex));
+
+		this._toolLoopCompactionIntent = {
+			sessionId: this.sessionId,
+			leafId: this.sessionManager.getLeafId(),
+			assistantTimestamp: turn.message.timestamp,
+			tailRole: tail.role,
+			minimumKeepRecentTokens,
+		};
+		return true;
+	}
+
+	private _matchesToolLoopCompactionIntent(intent: ToolLoopCompactionIntent): boolean {
+		return (
+			this._toolLoopCompactionIntent === intent &&
+			this.sessionId === intent.sessionId &&
+			this.sessionManager.getLeafId() === intent.leafId &&
+			this.agent.state.messages.at(-1)?.role === intent.tailRole
+		);
 	}
 
 	// =========================================================================
@@ -797,6 +859,7 @@ export class AgentSession {
 	 * Call this when completely done with the session.
 	 */
 	dispose(): void {
+		this._toolLoopCompactionIntent = undefined;
 		try {
 			this.abortRetry();
 			this.abortCompaction();
@@ -1039,6 +1102,21 @@ export class AgentSession {
 		this._lastAssistantMessage = undefined;
 		if (!msg) {
 			return false;
+		}
+
+		const checkpointIntent = this._toolLoopCompactionIntent;
+		if (checkpointIntent) {
+			if (
+				msg.timestamp !== checkpointIntent.assistantTimestamp ||
+				!this._matchesToolLoopCompactionIntent(checkpointIntent)
+			) {
+				this._toolLoopCompactionIntent = undefined;
+				return false;
+			}
+			const compacted = await this._runAutoCompaction("threshold", false, checkpointIntent);
+			const shouldContinue = compacted && this._matchesToolLoopCompactionIntent(checkpointIntent);
+			this._toolLoopCompactionIntent = undefined;
+			return shouldContinue;
 		}
 
 		if (this._isRetryableError(msg) && (await this._prepareRetry(msg))) {
@@ -1499,6 +1577,7 @@ export class AgentSession {
 	 * Abort current operation and wait for agent to become idle.
 	 */
 	async abort(): Promise<void> {
+		this._toolLoopCompactionIntent = undefined;
 		this.abortRetry();
 		this.agent.abort();
 		await this.waitForIdle();
@@ -1991,11 +2070,24 @@ export class AgentSession {
 	/**
 	 * Internal: Run auto-compaction with events.
 	 */
-	private async _runAutoCompaction(reason: "overflow" | "threshold", willRetry: boolean): Promise<boolean> {
+	private async _runAutoCompaction(
+		reason: "overflow" | "threshold",
+		willRetry: boolean,
+		checkpointIntent?: ToolLoopCompactionIntent,
+	): Promise<boolean> {
 		const settings = this.settingsManager.getCompactionSettings();
+		const effectiveSettings = checkpointIntent
+			? {
+					...settings,
+					keepRecentTokens: Math.max(settings.keepRecentTokens, checkpointIntent.minimumKeepRecentTokens),
+				}
+			: settings;
 		let started = false;
 
 		try {
+			if (checkpointIntent && !this._matchesToolLoopCompactionIntent(checkpointIntent)) {
+				return false;
+			}
 			if (!this.model) {
 				return false;
 			}
@@ -2017,7 +2109,7 @@ export class AgentSession {
 
 			const pathEntries = this.sessionManager.getBranch();
 
-			const preparation = prepareCompaction(pathEntries, settings);
+			const preparation = prepareCompaction(pathEntries, effectiveSettings);
 			if (!preparation) {
 				return false;
 			}
@@ -2055,6 +2147,11 @@ export class AgentSession {
 					extensionCompaction = extensionResult.compaction;
 					fromExtension = true;
 				}
+			}
+
+			if (checkpointIntent && !this._matchesToolLoopCompactionIntent(checkpointIntent)) {
+				this._emit({ type: "compaction_end", reason, result: undefined, aborted: true, willRetry: false });
+				return false;
 			}
 
 			let summary: string;
@@ -2097,8 +2194,21 @@ export class AgentSession {
 				});
 				return false;
 			}
+			if (checkpointIntent && !this._matchesToolLoopCompactionIntent(checkpointIntent)) {
+				this._emit({ type: "compaction_end", reason, result: undefined, aborted: true, willRetry: false });
+				return false;
+			}
 
-			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension);
+			const compactionEntryId = this.sessionManager.appendCompaction(
+				summary,
+				firstKeptEntryId,
+				tokensBefore,
+				details,
+				fromExtension,
+			);
+			if (checkpointIntent) {
+				checkpointIntent.leafId = compactionEntryId;
+			}
 			const newEntries = this.sessionManager.getEntries();
 			const sessionContext = this.sessionManager.buildSessionContext();
 			this.agent.state.messages = sessionContext.messages;
@@ -2134,6 +2244,9 @@ export class AgentSession {
 				if (lastMsg?.role === "assistant" && (lastMsg as AssistantMessage).stopReason === "error") {
 					this.agent.state.messages = messages.slice(0, -1);
 				}
+				return true;
+			}
+			if (checkpointIntent) {
 				return true;
 			}
 

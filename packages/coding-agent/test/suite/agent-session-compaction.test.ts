@@ -1,9 +1,12 @@
+import type { AgentTool } from "@earendil-works/pi-agent-core";
 import {
 	type AssistantMessage,
 	createAssistantMessageEventStream,
 	fauxAssistantMessage,
+	fauxToolCall,
 	type Model,
 } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { estimateTokens } from "../../src/core/compaction/index.ts";
 import { createHarness, type Harness } from "./harness.ts";
@@ -83,6 +86,19 @@ function seedCompactableSession(harness: Harness): void {
 	assistant.content = [{ type: "text", text: "assistant response to compact" }];
 	harness.sessionManager.appendMessage(assistant);
 	harness.session.agent.state.messages = harness.sessionManager.buildSessionContext().messages;
+}
+
+function createTool(name: string, toolRuns: string[], output: string): AgentTool {
+	return {
+		name,
+		label: name,
+		description: name,
+		parameters: Type.Object({}),
+		execute: async () => {
+			toolRuns.push(name);
+			return { content: [{ type: "text", text: output }], details: {} };
+		},
+	};
 }
 
 describe("AgentSession compaction characterization", () => {
@@ -168,6 +184,160 @@ describe("AgentSession compaction characterization", () => {
 		expect(compactionEntries).toHaveLength(1);
 		expect(compactionEnd?.result?.estimatedTokensAfter).toBeGreaterThan(0);
 		expect(getStreamCallCount()).toBe(1);
+	});
+
+	it("compacts a completed tool batch before the next request and continues once", async () => {
+		const toolRuns: string[] = [];
+		const providerContexts: string[][] = [];
+		const eventOrder: string[] = [];
+		let session: Harness["session"];
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 20_000, maxTokens: 100 }],
+			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 10_000 } },
+			tools: [createTool("first", toolRuns, "A".repeat(50_000)), createTool("second", toolRuns, "second")],
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", async (event) => ({
+						compaction: {
+							summary: "checkpoint summary",
+							firstKeptEntryId: event.preparation.firstKeptEntryId,
+							tokensBefore: event.preparation.tokensBefore,
+							details: { source: "test" },
+						},
+					}));
+					pi.on("tool_result", (event) => {
+						if (event.toolName === "second") {
+							session.agent.steer({
+								role: "user",
+								content: [{ type: "text", text: "queued operator message" }],
+								timestamp: Date.now(),
+							});
+						}
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		session = harness.session;
+		harness.session.subscribe((event) => {
+			if (event.type === "compaction_end") eventOrder.push("compaction_end");
+			if (event.type === "agent_settled") eventOrder.push("agent_settled");
+		});
+		harness.setResponses([
+			(context) => {
+				providerContexts.push(context.messages.map((message) => message.role));
+				return fauxAssistantMessage(fauxToolCall("first", {}, { id: "first-call" }), { stopReason: "toolUse" });
+			},
+			(context) => {
+				providerContexts.push(context.messages.map((message) => message.role));
+				return fauxAssistantMessage(fauxToolCall("second", {}, { id: "second-call" }), { stopReason: "toolUse" });
+			},
+			(context) => {
+				providerContexts.push(context.messages.map((message) => message.role));
+				eventOrder.push("provider_3");
+				return fauxAssistantMessage("final");
+			},
+		]);
+
+		await harness.session.prompt("start");
+
+		const compactionEntries = harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction");
+		expect(toolRuns).toEqual(["first", "second"]);
+		expect(harness.faux.state.callCount).toBe(3);
+		expect(compactionEntries).toHaveLength(1);
+		expect(providerContexts).toHaveLength(3);
+		expect(providerContexts[2]).toContain("toolResult");
+		expect(providerContexts[2]).toContain("user");
+		expect(providerContexts[2].slice(-2)).toEqual(["toolResult", "user"]);
+		expect(
+			harness.session.messages.filter((message) => message.role === "user").map((message) => message.content),
+		).toEqual([[{ type: "text", text: "queued operator message" }]]);
+		expect(eventOrder.indexOf("compaction_end")).toBeLessThan(eventOrder.indexOf("provider_3"));
+		expect(harness.eventsOfType("agent_settled")).toHaveLength(1);
+	});
+
+	it("does not checkpoint below the strict threshold", async () => {
+		const toolRuns: string[] = [];
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 2_000, maxTokens: 100 }],
+			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 100 } },
+			tools: [createTool("small", toolRuns, "small")],
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("small", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("final"),
+		]);
+
+		await harness.session.prompt("start");
+
+		expect(toolRuns).toEqual(["small"]);
+		expect(harness.faux.state.callCount).toBe(2);
+		expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toEqual([]);
+	});
+
+	it("does not continue when checkpoint compaction is cancelled, fails, or loses its session branch", async () => {
+		for (const outcome of ["cancel", "fail", "branch", "dispose"] as const) {
+			const toolRuns: string[] = [];
+			let session: Harness["session"];
+			const harness = await createHarness({
+				models: [{ id: "faux-1", contextWindow: 20_000, maxTokens: 100 }],
+				settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 10_000 } },
+				tools: [createTool("large", toolRuns, "A".repeat(50_000)), createTool("second", toolRuns, "second")],
+				extensionFactories: [
+					(pi) => {
+						pi.on("session_before_compact", async (event) => {
+							if (outcome === "cancel") return { cancel: true };
+							if (outcome === "fail") {
+								session.agent.streamFn = () => {
+									const stream = createAssistantMessageEventStream();
+									queueMicrotask(() => {
+										const message = fauxAssistantMessage("", {
+											stopReason: "error",
+											errorMessage: "compactor failed",
+										});
+										stream.push({ type: "error", reason: "error", error: message });
+										stream.end(message);
+									});
+									return stream;
+								};
+								return undefined;
+							}
+							if (outcome === "dispose") {
+								session.dispose();
+								return { cancel: true };
+							}
+							const firstEntry = event.branchEntries[0];
+							if (firstEntry) await session.navigateTree(firstEntry.id);
+							return {
+								compaction: {
+									summary: "stale checkpoint summary",
+									firstKeptEntryId: event.preparation.firstKeptEntryId,
+									tokensBefore: event.preparation.tokensBefore,
+									details: {},
+								},
+							};
+						});
+					},
+				],
+			});
+			harnesses.push(harness);
+			session = harness.session;
+			harness.setResponses([
+				fauxAssistantMessage(fauxToolCall("large", {}), { stopReason: "toolUse" }),
+				fauxAssistantMessage(fauxToolCall("second", {}), { stopReason: "toolUse" }),
+				fauxAssistantMessage("must not be requested"),
+			]);
+
+			await harness.session.prompt("start");
+
+			expect(toolRuns).toEqual(["large", "second"]);
+			expect(harness.faux.state.callCount).toBe(2);
+			expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toEqual([]);
+			if (outcome !== "dispose") {
+				expect(harness.eventsOfType("agent_settled")).toHaveLength(1);
+			}
+		}
 	});
 
 	it("cancels in-progress manual compaction when abortCompaction is called", async () => {
