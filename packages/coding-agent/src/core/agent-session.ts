@@ -2176,9 +2176,9 @@ export class AgentSession {
 				return false;
 			}
 
-			this._emit({ type: "compaction_start", reason });
 			this._autoCompactionAbortController = new AbortController();
 			started = true;
+			this._emit({ type: "compaction_start", reason });
 
 			let extensionCompaction: CompactionResult | undefined;
 			let fromExtension = false;

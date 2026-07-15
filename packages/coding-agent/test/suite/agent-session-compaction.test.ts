@@ -443,6 +443,54 @@ describe("AgentSession compaction characterization", () => {
 		expect(harness.eventsOfType("agent_settled")).toHaveLength(1);
 	});
 
+	it("publishes checkpoint cancellation before compaction_start listeners run", async () => {
+		const compactorStarted = createDeferred<void>();
+		const releaseCompactor = createDeferred<void>();
+		let compactionSignal: AbortSignal | undefined;
+		let abortPromise: Promise<void> | undefined;
+		const toolRuns: string[] = [];
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 20_000, maxTokens: 100 }],
+			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 10_000 } },
+			tools: [createTool("large", toolRuns, "A".repeat(50_000)), createTool("second", toolRuns, "second")],
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", async (event) => {
+						compactionSignal = event.signal;
+						compactorStarted.resolve(undefined);
+						await releaseCompactor.promise;
+						return undefined;
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.session.subscribe((event) => {
+			if (event.type === "compaction_start" && event.reason === "threshold") {
+				abortPromise = harness.session.abort();
+			}
+		});
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("large", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("second", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("must not be requested"),
+		]);
+
+		const promptPromise = harness.session.prompt("start");
+		await compactorStarted.promise;
+		expect(compactionSignal?.aborted).toBe(true);
+		if (!abortPromise) throw new Error("Expected compaction_start listener to abort the session");
+		await abortPromise;
+		await harness.session.waitForIdle();
+		await promptPromise;
+		releaseCompactor.resolve(undefined);
+
+		expect(toolRuns).toEqual(["large", "second"]);
+		expect(harness.faux.state.callCount).toBe(2);
+		expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toEqual([]);
+		expect(harness.eventsOfType("agent_settled")).toHaveLength(1);
+	});
+
 	it("does not checkpoint below the strict threshold", async () => {
 		const toolRuns: string[] = [];
 		const harness = await createHarness({
